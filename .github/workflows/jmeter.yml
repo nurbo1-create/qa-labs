@@ -1,0 +1,74 @@
+name: Lab15 JMeter load test
+
+# Іске қосу: GitHub -> Actions -> "Lab15 JMeter load test" -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      users:
+        description: "Пайдаланушылар саны (Thread Group)"
+        default: "50"
+      duration:
+        description: "Тест ұзақтығы, секунд"
+        default: "70"
+  push:
+    paths: ["jmeter/**", "ShopApi/**", ".github/workflows/jmeter.yml"]
+
+env:
+  JMETER_VERSION: "5.6.3"
+  USERS: ${{ github.event.inputs.users || '50' }}
+  DURATION: ${{ github.event.inputs.duration || '70' }}
+
+jobs:
+  jmeter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "8.0.x" }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+
+      - name: Start ShopApi (test object)
+        run: |
+          dotnet build ShopApi -c Release
+          nohup dotnet run -c Release --no-build --project ShopApi --urls http://localhost:5000 > api.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://localhost:5000/api/products/1 && break; sleep 1; done
+          echo; curl -s "http://localhost:5000/api/products?page=1&size=2"
+
+      - name: Download Apache JMeter
+        run: |
+          curl -sSL -o jmeter.tgz https://archive.apache.org/dist/jmeter/binaries/apache-jmeter-${JMETER_VERSION}.tgz
+          tar -xzf jmeter.tgz
+          echo "$PWD/apache-jmeter-${JMETER_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Debug run (1 user, 10 s)
+        working-directory: jmeter
+        run: jmeter -n -t catalog_test.jmx -Jusers=1 -Jrampup=1 -Jduration=10 -l results/debug.jtl
+
+      - name: Load test (${{ env.USERS }} users, ${{ env.DURATION }} s)
+        working-directory: jmeter
+        run: |
+          jmeter -n -t catalog_test.jmx -Jusers=$USERS -Jrampup=10 -Jduration=$DURATION \
+                 -l results/load.jtl -e -o report_load \
+                 -Jjmeter.reportgenerator.overall_granularity=5000
+
+      - name: Results summary
+        if: always()
+        working-directory: jmeter
+        run: |
+          {
+            echo "## JMeter: $USERS пайдаланушы, $DURATION с"
+            echo "| Сұраныс | Саны | Қате % | Орташа, мс | p90, мс | p95, мс | p99, мс | Throughput, req/s |"
+            echo "|---|---:|---:|---:|---:|---:|---:|---:|"
+            jq -r 'to_entries[] | .value | "| \(.transaction) | \(.sampleCount) | \(.errorPct|.*100|round/100) | \(.meanResTime|round) | \(.pct1ResTime|round) | \(.pct2ResTime|round) | \(.pct3ResTime|round) | \(.throughput|.*10|round/10) |"' report_load/statistics.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jmeter-report
+          path: |
+            jmeter/report_load
+            jmeter/results
+            api.log

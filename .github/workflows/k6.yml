@@ -1,0 +1,72 @@
+name: Lab17 k6 load and stress test
+
+# Іске қосу: GitHub -> Actions -> "Lab17 k6 load and stress test" -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      vus:
+        description: "Load test: пайдаланушылар саны"
+        default: "50"
+      duration:
+        description: "Load test: ұзақтығы"
+        default: "2m"
+      step:
+        description: "Stress test: әр кезең ұзақтығы (50/100/200/400)"
+        default: "30s"
+  push:
+    paths: ["k6/**", "ShopApi/**", ".github/workflows/k6.yml"]
+
+env:
+  VUS: ${{ github.event.inputs.vus || '50' }}
+  DURATION: ${{ github.event.inputs.duration || '2m' }}
+  STEP: ${{ github.event.inputs.step || '30s' }}
+  BASE_URL: http://localhost:5000
+
+jobs:
+  k6:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "8.0.x" }
+      - uses: grafana/setup-k6-action@v1
+
+      - name: Start ShopApi (test object)
+        run: |
+          dotnet build ShopApi -c Release
+          nohup dotnet run -c Release --no-build --project ShopApi --urls http://localhost:5000 > api.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf $BASE_URL/api/products/1 && break; sleep 1; done
+
+      - name: "Experiment A: Load test (${{ env.VUS }} users, ${{ env.DURATION }})"
+        env: { K6_WEB_DASHBOARD: "true", K6_WEB_DASHBOARD_EXPORT: k6/load-report.html }
+        run: k6 run --summary-export k6/load-summary.json k6/load_test.js
+
+      - name: "Experiment B: Stress test (50 -> 100 -> 200 -> 400 users)"
+        env: { K6_WEB_DASHBOARD: "true", K6_WEB_DASHBOARD_EXPORT: k6/stress-report.html }
+        # 400 пайдаланушыда шекті мәннен асу күтіледі: бұл — жүйенің өнімділік шегі
+        run: k6 run --summary-export k6/stress-summary.json k6/stress_test.js || echo "::warning::Stress test: thresholds breached (performance limit found)"
+
+      - name: Results summary
+        if: always()
+        run: |
+          {
+            echo "## Experiment A — Load test ($VUS VU, $DURATION)"
+            jq -r '"- Requests: \(.metrics.http_reqs.count)\n- Throughput: \(.metrics.http_reqs.rate|.*10|round/10) req/s\n- Avg: \(.metrics.http_req_duration.avg|round) ms, p95: \(.metrics.http_req_duration["p(95)"]|round) ms\n- Error rate: \(.metrics.http_req_failed.value*100|.*100|round/100) %"' k6/load-summary.json
+            echo
+            echo "## Experiment B — Stress test (кезең сайын)"
+            echo "| Пайдаланушы | p95, мс | Қате % |"
+            echo "|---:|---:|---:|"
+            for s in u050 u100 u200 u400; do
+              jq -r --arg s "$s" '"| \($s|ltrimstr("u")|tonumber) | \(.metrics["http_req_duration{scenario:"+$s+"}"]["p(95)"]|round) | \(.metrics["http_req_failed{scenario:"+$s+"}"].value*100|.*100|round/100) |"' k6/stress-summary.json
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload k6 reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-reports
+          path: |
+            k6/*.html
+            k6/*.json
+            api.log

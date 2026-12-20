@@ -1,0 +1,6 @@
+bin/
+obj/
+results/
+report*/
+*.jtl
+k6/*.html
